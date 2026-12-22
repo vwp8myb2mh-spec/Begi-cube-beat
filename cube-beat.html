@@ -272,8 +272,8 @@ function driver(kind,o){ // o:{enc,mac,write,emit,alive}
       if(d[1]===2)state(d,d[3],40,77);else if(d[1]===1)one(d,d[7],72)}},
     gan4:{init:()=>send(pad([0xdd,4,0,0xed],20)),on(x){const d=o.enc.dec(x);
       if(d[0]===0xed)state(d,d[2],32,69);else if(d[0]===1)one(d,d[6],64)}},
-    moyu:{init:()=>send(pad([163],20)),on(x){const d=o.enc.dec(x);
-      if(d[0]===163){if(last<0)last=d[19];o.alive()}
+    moyu:{init:async()=>{for(const c of [161,163,164,161,163,164,163])await send(pad([c],20))},on(x){const d=o.enc.dec(x); // V11は問い合わせ一式を2回送るまで応答しない
+      if(d[0]===163){const n=Array(8).fill(0);for(let i=0;i<48;i++)n[bits(d,8+3*i,3)]++;if(n.slice(0,6).every(v=>v===8)){if(last<0)last=d[19];o.alive()}}
       else if(d[0]===165&&last>=0)run(d[11],5,i=>{const m=bits(d,96+5*i,5);return m<12&&['FBUDLR'[m>>1],m&1?-1:1]})}},
     qiyi:(()=>{const a=new AES(KEY.qiyi);let ts=0;
       const msg=c=>{let m=[0xfe,c.length+4,...c];const k=crc16(m);m.push(k&255,k>>8);m=pad(m,Math.ceil(m.length/16)*16);const r=[];for(let i=0;i<m.length;i+=16)r.push(...a.enc(m.slice(i,i+16)));return o.write(r)};
@@ -304,7 +304,7 @@ function macFromAd(name,md){
   if(/^WCU/.test(name))return v.slice(-6).reverse();
   return v.slice(0,9).slice(-6).reverse();
 }
-const macFromName=n=>{let m;if(m=/^WCU_MY32_([0-9A-F]{4})$/i.exec(n))return macBytes('CF301600'+m[1]);if(m=/^(?:QY-QYSC|XMD-TornadoV4-i)-.-([0-9A-F]{4})$/i.exec(n))return macBytes('CCA30000'+m[1]);return null};
+const macsFromName=n=>{let m;if(m=/^WCU_MY3\d?_([0-9A-F]{4})$/i.exec(n))return ['02','00','01'].map(v=>macBytes('CF3016'+v+m[1]));if(m=/^(?:QY-QYSC|XMD-TornadoV4-i)-.-([0-9A-F]{4})$/i.exec(n))return [macBytes('CCA30000'+m[1])];return []};
 async function readAd(dev){
   if(!dev.watchAdvertisements)return null;
   const ab=new AbortController();
@@ -330,20 +330,26 @@ async function link(dev,typed){
   try{
     const needs=/^(GAN|MG|AiCube|WCU|QY|XMD)/.test(name);
     let mac=typed||macBytes(store.get(mk,''));
-    if(needs&&!mac)mac=await readAd(dev)||macFromName(name);
-    if(needs&&!mac){askMac(dev,'');return}
+    if(needs&&!mac)mac=await readAd(dev);
+    const cand=[mac,...macsFromName(name)].filter((m,i,a)=>m&&a.findIndex(q=>q&&macText(q)===macText(m))===i);
+    if(needs&&!cand.length){askMac(dev,'');return}
     const gatt=await dev.gatt.connect(),svs=await gatt.getPrimaryServices();
     const has=svs.map(s=>s.uuid.toLowerCase()),kind=Object.keys(SV).find(k=>has.includes(SV[k]));
     if(!kind){gatt.disconnect();throw Error('対応していないキューブです')}
     const sv=svs[has.indexOf(SV[kind])],rx=await sv.getCharacteristic(CH[kind][0]),tx=CH[kind][1]&&(CH[kind][1]===CH[kind][0]?rx:await sv.getCharacteristic(CH[kind][1]));
-    let q=Promise.resolve(),ok;const alive=new Promise(r=>ok=r);
-    const write=a=>q=q.catch(()=>{}).then(()=>{const b=new Uint8Array(a);return tx.writeValueWithResponse&&tx.properties?.write!==false?tx.writeValueWithResponse(b):tx.writeValueWithoutResponse?tx.writeValueWithoutResponse(b):tx.writeValue(b)});
+    let q=Promise.resolve(),dr=null,rxN=0;
+    const write=a=>q=q.catch(()=>{}).then(()=>{const b=new Uint8Array(a);const w=tx.writeValueWithResponse&&tx.properties?.write!==false?tx.writeValueWithResponse(b):tx.writeValueWithoutResponse?tx.writeValueWithoutResponse(b):tx.writeValue(b);return tx.writeValue?w.catch(()=>tx.writeValue(b)):w});
     const k=kind==='moyu'?KEY.moyu:/^AiCube/.test(name)?KEY.ai:KEY.gan;
-    const dr=driver(kind,{enc:/^gan|moyu/.test(kind)?new Salted(k[0],k[1],mac):null,mac,write,alive:()=>ok(true),emit:(f,d)=>input(f,d,'cube')});
-    rx.addEventListener('characteristicvaluechanged',e=>{const v=e.target.value;dr.on([...new Uint8Array(v.buffer,v.byteOffset,v.byteLength)])});
-    await rx.startNotifications();await dr.init();
-    let good=false;for(let i=0;i<3&&!good;i++){good=await Promise.race([alive,wait(1800)]);if(!good&&i<2)await dr.init()}
-    if(!good){store.set(mk,'');gatt.disconnect();if(needs){askMac(dev,macText(mac),!!typed);return}throw Error('キューブから応答がありません')}
+    rx.addEventListener('characteristicvaluechanged',e=>{const v=e.target.value;rxN++;if(dr)dr.on([...new Uint8Array(v.buffer,v.byteOffset,v.byteLength)])});
+    await rx.startNotifications();
+    let good=false;const list=needs?cand:[null];
+    for(let i=0;i<list.length&&!good;i++){ // 候補のMACを順に試し、キューブの状態が正しく読めたものを採用
+      mac=list[i];if(list.length>1)$('linkS').textContent=`アドレスを確認中（${i+1}/${list.length}）`;
+      let ok;const alive=new Promise(r=>ok=r);
+      dr=driver(kind,{enc:/^gan|moyu/.test(kind)?new Salted(k[0],k[1],mac):null,mac,write,alive:()=>ok(true),emit:(f,d)=>{if(Cube.on)input(f,d,'cube')}});
+      for(let j=0;j<2&&!good;j++){await dr.init();good=await Promise.race([alive,wait(2500)])}
+    }
+    if(!good){store.set(mk,'');gatt.disconnect();if(needs){askMac(dev,macText(typed||cand[0]),`解読できませんでした（${name}・${kind}・受信${rxN}件・候補${cand.length}個）。この行が見える画面を送ってください。`);return}throw Error('キューブから応答がありません')}
     if(needs)store.set(mk,macText(mac));
     Cube.dev=dev;Cube.on=true;Cube.name=name;$('macBox').hidden=true;
     dev.addEventListener('gattserverdisconnected',()=>{Cube.on=false;idle();tip();if(G.state==='play')pause('キューブの接続が切れました');else toast('キューブの接続が切れました')},{once:true});
@@ -352,7 +358,7 @@ async function link(dev,typed){
   finally{Cube.busy=false;if(!Cube.on)idle()}
 }
 let macDev=null;
-function askMac(dev,v,bad){macDev=dev;$('mac').value=v;$('macE').textContent=bad?'このアドレスでは解読できませんでした。':'';$('macBox').hidden=false}
+function askMac(dev,v,bad){macDev=dev;$('mac').value=v;$('macE').textContent=bad||'';$('macBox').hidden=false}
 $('macOk').onclick=()=>{const m=macBytes($('mac').value);if(!m){$('macE').textContent='0〜9とA〜Fの12けたで入れてください。';return}if(!Cube.busy){$('macE').textContent='確認しています…';link(macDev,m)}};
 $('macX').onclick=()=>{$('macBox').hidden=true};
 function help(){const framed=(()=>{try{return window.self!==window.top}catch{return true}})();
@@ -521,7 +527,7 @@ function frame(now){
   g.fillStyle='#17151812';
   for(let i=0;i<7;i++)for(let j=0;j<7;j++)if((i*3+j*5)%4<2){const z=u*(.78+.06*beat);g.save();g.translate(W/2+(i-3)*u,H/2+(j-3)*u);g.rotate(-.2);box(-z/2,-z/2,z,z,z*.14);g.fill();g.restore()}
   const wide=W>=820,R=road(),far=sc(0);
-  const goal=inGame?{x:W/2,y:R.top+(R.line-R.top)*far*.62,s:Math.min(W*.075,H*.05)}:wide?{x:W*.25,y:H*.54,s:Math.min(W*.085,H*.14)}:{x:W/2,y:Math.max(190,H*.29)-$('menu').scrollTop,s:Math.min(W*.13,H*.062)};
+  const gp=document.querySelector('.gap').getBoundingClientRect(),goal=inGame?{x:W/2,y:R.top+(R.line-R.top)*far*.62,s:Math.min(W*.075,H*.05)}:wide?{x:W*.25,y:H*.54,s:Math.min(W*.085,H*.14)}:{x:W/2,y:gp.top+gp.height*.5,s:Math.min(W*.14,gp.height*.2)};
   const m=calm?1:1-Math.exp(-dt*9);for(const k in goal)view[k]+=(goal[k]-view[k])*m;
   if(inGame){
     /* レーン */
